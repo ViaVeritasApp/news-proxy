@@ -8,12 +8,16 @@ services:
       context: ./
       dockerfile: ./Dockerfile
     init: true
+    # The cluster's limit. Each Chrome runs a few hundred threads, and pids_limit counts threads.
+    mem_limit: 2g
+    pids_limit: 4096
     stdin_open: true
     environment:
       - DEBUG=true
       - BROWSER_ENGINE=cloak
+      - NEWS_PROXY_TOKEN=${NEWS_PROXY_TOKEN:?set NEWS_PROXY_TOKEN to the token news-scraper sends}
     ports:
-      - "3123:3000"
+      - "127.0.0.1:3123:3000"
     networks:
       - core_network
     cap_add:

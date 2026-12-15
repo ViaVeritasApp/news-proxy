@@ -1,24 +1,50 @@
-import {bool, cleanEnv, num, port, str} from 'envalid';
+import {bool, cleanEnv, makeValidator, num, port, str} from 'envalid';
+
+const secret = makeValidator<string>(value => {
+    if (!value) throw new Error('must not be empty');
+    return value;
+});
+
+const count = makeValidator<number>(value => {
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1) throw new Error('must be a whole number of at least 1');
+    return n;
+});
 
 export const environment = cleanEnv(process.env, {
+    // 0.0.0.0 so the pod is reachable on its cluster address; the token guards it.
+    HOST: str({default: '0.0.0.0'}),
     PORT: port({default: 3000}),
+
+    // Every request carries it as X-Proxy-Token.
+    NEWS_PROXY_TOKEN: secret(),
 
     // Engine used when a request does not name one. `axios` is a plain forward.
     BROWSER_ENGINE: str({choices: ['axios', 'puppeteer', 'cloak'], default: 'axios'}),
 
     DEBUG: bool({default: false}),
 
+    // Comma-separated hostnames that may resolve to private addresses (self-hosted targets).
+    ALLOWED_PRIVATE_HOSTS: str({default: ''}),
+
     // How long a browser engine waits for a challenge to clear.
     RESPONSE_TIMEOUT: num({default: 5000}),
+    // Upper bound on X-Proxy-Timeout.
+    RESPONSE_TIMEOUT_CAP: num({default: 120_000}),
     // Upper bound on X-Proxy-Max-Retries.
     MAX_RETRIES_CAP: num({default: 3}),
     // Per-attempt navigation/request timeout.
     NAV_TIMEOUT: num({default: 30_000}),
 
-    // Concurrent browser-engine requests, each holding its own Chrome. 0 is unbounded,
-    // which lets a burst of callers launch more Chromes than the memory limit fits.
-    BROWSER_CONCURRENCY: num({default: 0}),
-    MAX_BODY_BYTES: num({default: 256 * 1024 * 1024}),
+    // Concurrent browser-engine requests, each holding its own Chrome, and how many more
+    // may wait for one before the rest are refused with 503.
+    BROWSER_CONCURRENCY: count({default: 4}),
+    BROWSER_QUEUE: num({default: 32}),
+    // The same for the axios engine, each request holding up to MAX_BODY_BYTES.
+    AXIOS_CONCURRENCY: count({default: 16}),
+    AXIOS_QUEUE: num({default: 128}),
+    // Decompressed size.
+    MAX_BODY_BYTES: num({default: 20 * 1024 * 1024}),
 
     // Sent upstream unless a request overrides them with X-C-<Header>.
     FORWARD_USER_AGENT: str({default: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:144.0) Gecko/20100101 Firefox/144.0'}),
@@ -30,7 +56,6 @@ export const FORWARD_HEADERS: Record<string, string> = {
     'User-Agent': environment.FORWARD_USER_AGENT,
     'Accept': environment.FORWARD_ACCEPT,
     'Accept-Language': environment.FORWARD_ACCEPT_LANGUAGE,
-    'Connection': 'keep-alive',
 };
 
 // Per-country pools: one PROXIES_<CC> per country, so they cannot be declared statically.

@@ -14,15 +14,21 @@ const BROWSER_MANAGED = new Set([
 
 const isSecHeader = (name: string) => name.startsWith('sec-fetch-') || name.startsWith('sec-ch-');
 
+// What may go to any origin. Every other caller header (Authorization, Cookie, API keys,
+// whatever the caller named) goes to the target's origin only.
+export const CROSS_ORIGIN_SAFE = new Set(['user-agent', 'accept', 'accept-language']);
+
 /**
- * Applies caller headers to a page using the right mechanism for each.
+ * Applies caller headers to a page using the right mechanism for each, and returns those
+ * that only requests to the target's origin may carry.
  *
  * User-Agent and Accept-Language go through dedicated APIs rather than raw headers,
  * because both have a JS-visible counterpart (`navigator.userAgent`, `navigator.languages`)
  * that stays at the default otherwise - a mismatch trivially detectable from the page.
  */
-export const applyHeaders = async (page: Page, headers: Record<string, string>): Promise<string[]> => {
+export const applyHeaders = async (page: Page, headers: Record<string, string>): Promise<{dropped: string[]; scoped: Record<string, string>}> => {
     const extra: Record<string, string> = {};
+    const scoped: Record<string, string> = {};
     const dropped: string[] = [];
     let userAgent: string | undefined;
     let acceptLanguage: string | undefined;
@@ -33,7 +39,8 @@ export const applyHeaders = async (page: Page, headers: Record<string, string>):
         if (key === 'user-agent') userAgent = value;
         else if (key === 'accept-language') acceptLanguage = value;
         else if (BROWSER_MANAGED.has(key) || isSecHeader(key)) dropped.push(name);
-        else extra[name] = value;
+        else if (CROSS_ORIGIN_SAFE.has(key)) extra[name] = value;
+        else scoped[name] = value;
     }
 
     // setUserAgent also updates navigator.userAgent and the UA client hints.
@@ -56,5 +63,14 @@ export const applyHeaders = async (page: Page, headers: Record<string, string>):
 
     if (Object.keys(extra).length) await page.setExtraHTTPHeaders(extra);
 
-    return dropped;
+    return { dropped, scoped };
+};
+
+// The request's own headers with `scoped` laid over them, names compared without case.
+export const withScoped = (headers: Record<string, string>, scoped: Record<string, string>): {name: string; value: string}[] => {
+    const merged = new Map<string, {name: string; value: string}>();
+    for (const [name, value] of [...Object.entries(headers), ...Object.entries(scoped)]) {
+        merged.set(name.toLowerCase(), { name, value });
+    }
+    return [...merged.values()];
 };

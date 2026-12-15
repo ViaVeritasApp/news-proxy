@@ -9,6 +9,9 @@ export type Proxy = AxiosProxyConfig & { id: string };
 // so a random pick is almost always acceptable on the first try.
 const SAMPLE_ATTEMPTS = 8;
 
+// Hosts whose last proxy is remembered; the least recently fetched is forgotten first.
+const LAST_USED_HOSTS = 2000;
+
 /**
  * The upstream pools, one per country, from the PROXIES_<CC> environment variables.
  *
@@ -18,12 +21,13 @@ const SAMPLE_ATTEMPTS = 8;
 export class Proxies {
     private static readonly proxies: Record<string, Proxy[]> = {};
     private static all: Proxy[] = [];
-    private static readonly lastUsed: Record<string, Proxy> = {};
+    private static readonly lastUsed = new Map<string, Proxy>();
     private static byId: Record<string, Proxy> = {};
     private static loaded = false;
 
     public static load() {
         for (const key in this.proxies) delete this.proxies[key];
+        this.lastUsed.clear();
         this.byId = {};
         this.all = [];
 
@@ -136,7 +140,7 @@ export class Proxies {
         if (pool.length === 0) return undefined;
 
         const hostname = new URL(url).hostname;
-        const last = this.lastUsed[hostname];
+        const last = this.lastUsed.get(hostname);
         const excluded = (p: Proxy) => exclude?.has(p.id) ?? false;
 
         // Rejection sampling rather than filtering the pool: filtering built a copy of
@@ -156,15 +160,13 @@ export class Proxies {
         if (!cp) cp = pool.find(p => !excluded(p) && p !== last) ?? pool.find(p => !excluded(p));
         if (!cp) return undefined;
 
-        this.lastUsed[hostname] = cp;
+        this.lastUsed.delete(hostname);
+        this.lastUsed.set(hostname, cp);
+        if (this.lastUsed.size > LAST_USED_HOSTS) this.lastUsed.delete(this.lastUsed.keys().next().value!);
         return cp;
     }
 
-    public static toProxyServer(p: Proxy): string {
-        return `${p.protocol ?? 'http'}://${p.host}:${p.port}`;
-    }
-
-    // Full proxy URL with inline credentials (for engines that take the proxy at launch).
+    // Full proxy URL with inline credentials, for the agents that connect through it.
     public static toProxyUrl(p: Proxy): string {
         const protocol = p.protocol ?? 'http';
         if (p.auth) {
