@@ -16,6 +16,8 @@ export interface FetchRequest {
     headers: Record<string, string>;
     waitUntil: WaitUntil;
     responseTimeout: number;
+    // Aborted when the caller goes away.
+    signal?: AbortSignal;
 }
 
 // `blocked` is the engine's verdict on whether to rotate to another proxy. Keeping it
@@ -49,6 +51,6 @@ export interface AcquiredPage {
 export interface BrowserEngine {
     readonly name: Engine;
     init?(): Promise<void>;
-    // Open a page routed through the given proxy (or direct when undefined).
-    acquire(proxy: Proxy | undefined, userAgent?: string): Promise<AcquiredPage>;
+    // Open a page whose every connection goes through `proxyServer`, the request's egress.
+    acquire(proxyServer: string, userAgent?: string): Promise<AcquiredPage>;
 }

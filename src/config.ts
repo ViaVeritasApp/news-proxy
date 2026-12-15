@@ -31,6 +31,13 @@ export interface RequestConfig {
     headers: Record<string, string>;  // what actually goes upstream
 }
 
+// Belong to the connection the engine opens, not to the caller: a Content-Length on a
+// bodiless GET would leave a pooled connection reading the next request as its body.
+const CONNECTION_LEVEL = new Set([
+    'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'transfer-encoding',
+    'upgrade', 'host', 'content-length', 'te', 'trailer',
+]);
+
 // X-C-<Header> overrides a default outright. Empty value removes the header.
 const collectHeaders = (req: Request): Record<string, string> => {
     const headers: Record<string, string> = { ...DEFAULT_FORWARD_HEADERS };
@@ -42,7 +49,7 @@ const collectHeaders = (req: Request): Record<string, string> => {
         if (!name.toLowerCase().startsWith('x-c-')) continue;
 
         const target = name.slice(4);
-        if (!target) continue;
+        if (!target || CONNECTION_LEVEL.has(target.toLowerCase())) continue;
 
         const key = canonical.get(target.toLowerCase()) ?? target;
         const resolved = Array.isArray(value) ? value.join(', ') : value ?? '';
@@ -65,7 +72,7 @@ export const parseConfig = (req: Request): RequestConfig => {
 
     const timeoutHeader = parseInt(req.header('X-Proxy-Timeout') ?? '', 10);
     const responseTimeout = Number.isFinite(timeoutHeader) && timeoutHeader > 0
-        ? timeoutHeader : environment.RESPONSE_TIMEOUT;
+        ? Math.min(timeoutHeader, environment.RESPONSE_TIMEOUT_CAP) : environment.RESPONSE_TIMEOUT;
 
     const retriesHeader = parseInt(req.header('X-Proxy-Max-Retries') ?? '', 10);
     const maxRetries = Number.isFinite(retriesHeader)
