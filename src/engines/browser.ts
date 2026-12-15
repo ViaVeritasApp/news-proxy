@@ -1,38 +1,18 @@
-import { HTTPResponse, Page } from 'puppeteer';
+import { HTTPResponse, Page, Protocol } from 'puppeteer';
 import { CHALLENGE_TITLE, isChallenge, isHardBlock } from '../cloudflare.js';
-import { debug } from '../log.js';
+import { debug, redact } from '../log.js';
 import { Proxy } from '../proxies.js';
 import { BrowserEngine, FetchOutcome, FetchRequest, RequestEngine } from './types.js';
-import { applyHeaders } from './headers.js';
+import { applyHeaders, withScoped } from './headers.js';
+import { withTimeout } from './lifecycle.js';
+import { createGate } from './gate.js';
 import { environment } from '../environment.js';
-
-// Runs at most `limit` calls at once and queues the rest, FIFO. 0 disables it.
-const createGate = (limit: number) => {
-    if (limit <= 0) return <T>(fn: () => Promise<T>) => fn();
-
-    let active = 0;
-    const waiting: (() => void)[] = [];
-    const release = () => {
-        const next = waiting.shift();
-        // A waiter inherits the slot, so `active` only drops when nobody wants it.
-        if (next) next();
-        else active--;
-    };
-
-    return async <T>(fn: () => Promise<T>): Promise<T> => {
-        if (active >= limit) await new Promise<void>(resolve => waiting.push(resolve));
-        else active++;
-        try {
-            return await fn();
-        } finally {
-            release();
-        }
-    };
-};
+import { isRefusal, RefusedDestination } from '../destination.js';
+import { Egress, openEgress } from './egress.js';
 
 // Every in-flight browser request holds a Chrome, and Chrome is what the memory limit is
-// spent on. Unbounded by default; a cap queues the surplus instead of launching it.
-const gate = createGate(environment.BROWSER_CONCURRENCY);
+// spent on. A cap queues the surplus instead of launching it.
+const gate = createGate('browser', environment.BROWSER_CONCURRENCY, environment.BROWSER_QUEUE);
 
 // Wraps a page-based engine as a RequestEngine. The challenge handling lives here
 // because clearing an interstitial needs the live page.
@@ -41,16 +21,138 @@ export const asRequestEngine = (engine: BrowserEngine): RequestEngine => ({
     init: engine.init?.bind(engine),
 
     fetch(req: FetchRequest, proxy: Proxy | undefined): Promise<FetchOutcome> {
-        return gate(() => browserFetch(engine, req, proxy));
+        return gate(async () => req.signal?.aborted
+            ? { status: 503, body: 'caller-gone', blocked: false }
+            : browserFetch(engine, req, proxy));
     },
 });
 
+class TooLarge extends Error {
+    constructor() {
+        super(`response over ${environment.MAX_BODY_BYTES} bytes`);
+    }
+}
+
+// Measured in the page, so an oversized document never crosses into this process.
+const content = async (page: Page): Promise<string> => {
+    const length = await page.evaluate(() => document.documentElement?.outerHTML.length ?? 0);
+    if (length > environment.MAX_BODY_BYTES) throw new TooLarge();
+    return page.content();
+};
+
+const decodedSize = (page: Page): Promise<number> => page.evaluate(() =>
+    (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)?.decodedBodySize ?? 0);
+
 // HTML takes the rendered DOM; response.text() is the pre-script body. Feeds stay raw,
 // since page.content() would wrap them in Chrome's XML viewer.
-const readBody = async (page: Page, response: HTTPResponse | null): Promise<string> => {
+const read = async (page: Page, response: HTTPResponse | null): Promise<string> => {
     const contentType = response?.headers()['content-type'];
-    if (!response || !contentType || /html|xml\+xhtml/i.test(contentType)) return page.content();
-    return response.text().catch(() => page.content());
+    if (!response || !contentType || /html|xml\+xhtml/i.test(contentType)) return content(page);
+
+    const declared = Number(response.headers()['content-length']) || 0;
+    if (Math.max(declared, await decodedSize(page)) > environment.MAX_BODY_BYTES) throw new TooLarge();
+    const text = await response.text().catch(() => content(page));
+    if (Buffer.byteLength(text) > environment.MAX_BODY_BYTES) throw new TooLarge();
+    return text;
+};
+
+// response.text() waits for the body to end, which a server can put off forever.
+const readBody = (page: Page, response: HTTPResponse | null): Promise<string> =>
+    withTimeout(read(page, response), environment.NAV_TIMEOUT);
+
+const WEB_SCHEMES = new Set(['http:', 'https:']);
+const SUBRESOURCE_SCHEMES = new Set(['http:', 'https:', 'data:', 'blob:']);
+
+const protocolOf = (url: string): string => {
+    try {
+        return new URL(url).protocol;
+    } catch {
+        return '';
+    }
+};
+
+// Navigations of the page itself go to http(s) only, and their hosts are noted so a
+// navigation the egress refused is reported as refused. The caller's scoped headers go on
+// requests to the target's origin only. A session of our own rather than puppeteer's
+// interception, which answers every auth challenge with Chrome's default.
+const guardRequests = async (
+    page: Page,
+    navigatedHosts: Set<string>,
+    targetOrigin: string,
+    scoped: Record<string, string>,
+): Promise<void> => {
+    const session = await page.createCDPSession();
+    const { frameTree } = await session.send('Page.getFrameTree');
+    const mainFrameId = frameTree.frame.id;
+
+    session.on('Fetch.requestPaused', (event: Protocol.Fetch.RequestPausedEvent) => {
+        const { requestId, request, resourceType, frameId } = event;
+        const protocol = protocolOf(request.url);
+        const topLevel = resourceType === 'Document' && frameId === mainFrameId;
+
+        if (topLevel && WEB_SCHEMES.has(protocol)) navigatedHosts.add(new URL(request.url).hostname);
+        if ((topLevel && !WEB_SCHEMES.has(protocol)) || !SUBRESOURCE_SCHEMES.has(protocol)) {
+            debug(`browser: refused a ${protocol} request`);
+            session.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+            return;
+        }
+        const ownOrigin = WEB_SCHEMES.has(protocol) && new URL(request.url).origin === targetOrigin;
+        const headers = ownOrigin && Object.keys(scoped).length ? withScoped(request.headers, scoped) : undefined;
+        session.send('Fetch.continueRequest', { requestId, headers }).catch(() => {});
+    });
+
+    // Only a site asks: the upstream proxy's credentials live in the egress. The site's
+    // 401 is what the caller gets.
+    session.on('Fetch.authRequired', ({ requestId }: Protocol.Fetch.AuthRequiredEvent) => {
+        session.send('Fetch.continueWithAuth', { requestId, authChallengeResponse: { response: 'CancelAuth' } }).catch(() => {});
+    });
+
+    await session.send('Fetch.enable', { patterns: [{ urlPattern: '*' }], handleAuthRequests: true });
+};
+
+const visit = async (page: Page, req: FetchRequest, name: string): Promise<FetchOutcome> => {
+    // A cleared challenge navigates again, and that document is the one to return.
+    let lastNav: HTTPResponse | null = null;
+    page.on('response', r => {
+        if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) lastNav = r;
+    });
+
+    const navResponse = await page.goto(req.url, { waitUntil: req.waitUntil, timeout: environment.NAV_TIMEOUT });
+
+    let status = navResponse?.status() ?? 200;
+    let contentType = navResponse?.headers()['content-type'];
+    let body = await readBody(page, navResponse);
+
+    if (isHardBlock(body)) {
+        // Terminal Cloudflare ban — no point waiting, rotate to another IP.
+        debug(`${name}: hard block (Cloudflare IP ban) — failing fast`);
+        return { status, body, contentType, blocked: true };
+    }
+
+    if (isChallenge(body)) {
+        debug(`${name}: challenge detected, waiting up to ${req.responseTimeout}ms`);
+        try {
+            await page.waitForFunction(
+                (pattern: string) => !new RegExp(pattern, 'i').test(document.title || ''),
+                { timeout: req.responseTimeout, polling: 500 },
+                CHALLENGE_TITLE.source,
+            );
+            await page.waitForNetworkIdle({ idleTime: 500, timeout: req.responseTimeout }).catch(() => {});
+        } catch { /* still challenged after the wait budget */ }
+
+        const cleared: HTTPResponse | null = lastNav ?? navResponse;
+        contentType = cleared?.headers()['content-type'];
+        body = await readBody(page, cleared);
+        if (isHardBlock(body) || CHALLENGE_TITLE.test(await page.title())) {
+            debug(`${name}: challenge NOT cleared`);
+            return { status: 503, body, contentType, blocked: true };
+        }
+
+        debug(`${name}: challenge cleared`);
+        status = 200;
+    }
+
+    return { status, body, contentType, blocked: false };
 };
 
 const browserFetch = async (
@@ -59,65 +161,33 @@ const browserFetch = async (
     proxy: Proxy | undefined,
 ): Promise<FetchOutcome> => {
     let dispose: () => Promise<void> = async () => {};
+    let egress: Egress | undefined;
+    const navigatedHosts = new Set<string>();
+    const navigationRefused = () => [...navigatedHosts].some(host => egress?.refused(host));
 
     try {
-        const acquired = await engine.acquire(proxy, req.headers['User-Agent']);
+        egress = await openEgress(proxy);
+        const acquired = await engine.acquire(egress.server, req.headers['User-Agent']);
         const page = acquired.page;
         dispose = acquired.dispose;
 
-        const dropped = await applyHeaders(page, req.headers);
+        const { dropped, scoped } = await applyHeaders(page, req.headers);
+        await guardRequests(page, navigatedHosts, new URL(req.url).origin, scoped);
         if (dropped.length) debug(`${engine.name}: Chrome manages these, not sent — ${dropped.join(', ')}`);
 
-        // A cleared challenge navigates again, and that document is the one to return.
-        let lastNav: HTTPResponse | null = null;
-        page.on('response', r => {
-            if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) lastNav = r;
-        });
-
-        const navResponse = await page.goto(req.url, { waitUntil: req.waitUntil, timeout: environment.NAV_TIMEOUT });
-
-        let status = navResponse?.status() ?? 200;
-        let contentType = navResponse?.headers()['content-type'];
-        let body = await readBody(page, navResponse);
-
-        if (isHardBlock(body)) {
-            // Terminal Cloudflare ban — no point waiting, rotate to another IP.
-            debug(`${engine.name}: hard block (Cloudflare IP ban) — failing fast`);
-            return { status, body, contentType, blocked: true };
-        }
-
-        if (isChallenge(body)) {
-            debug(`${engine.name}: challenge detected, waiting up to ${req.responseTimeout}ms`);
-            try {
-                await page.waitForFunction(
-                    (pattern: string) => !new RegExp(pattern, 'i').test(document.title || ''),
-                    { timeout: req.responseTimeout, polling: 500 },
-                    CHALLENGE_TITLE.source,
-                );
-                await page.waitForNetworkIdle({ idleTime: 500, timeout: req.responseTimeout }).catch(() => {});
-            } catch { /* still challenged after the wait budget */ }
-
-            const cleared: HTTPResponse | null = lastNav ?? navResponse;
-            contentType = cleared?.headers()['content-type'];
-            body = await readBody(page, cleared);
-            if (isHardBlock(body) || CHALLENGE_TITLE.test(await page.title())) {
-                debug(`${engine.name}: challenge NOT cleared`);
-                return { status: 503, body, contentType, blocked: true };
-            }
-
-            debug(`${engine.name}: challenge cleared`);
-            status = 200;
-        }
-
-        return { status, body, contentType, blocked: false };
+        const outcome = await visit(page, req, engine.name);
+        if (navigationRefused()) throw new RefusedDestination(req.url);
+        return outcome;
     } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'Unknown error';
-        debug(`${engine.name}: error — ${message}`);
-        return { status: 503, body: message, blocked: true };
+        if (isRefusal(err) || navigationRefused()) throw new RefusedDestination(req.url);
+        if (err instanceof TooLarge) return { status: 502, body: 'response-too-large', blocked: false };
+        debug(`${engine.name}: error — ${redact(err instanceof Error ? err.message : String(err))}`);
+        return { status: 503, body: 'upstream-error', blocked: true };
     } finally {
         // A failed dispose must not replace the outcome, but it must be visible: what it
         // leaves behind is a live browser.
         await dispose().catch((err: unknown) =>
             debug(`${engine.name}: dispose failed — ${err instanceof Error ? err.message : err}`));
+        await egress?.close();
     }
 };

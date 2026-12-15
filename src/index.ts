@@ -1,13 +1,33 @@
-import express, { Request, Response } from 'express';
+import crypto from 'node:crypto';
+import express, { NextFunction, Request, Response } from 'express';
 import { Proxies, Proxy } from './proxies.js';
-import { debug, DEBUG } from './log.js';
+import { debug, DEBUG, redact } from './log.js';
 import { parseConfig, DEFAULT_ENGINE } from './config.js';
 import { ENGINES, initEngines } from './engines/index.js';
 import { environment } from './environment.js';
+import { checkDestination, isRefusal } from './destination.js';
+import { Busy } from './engines/gate.js';
 
 const PORT = environment.PORT;
 
 const app = express();
+
+const TOKEN_DIGEST = crypto.createHash('sha256').update(environment.NEWS_PROXY_TOKEN).digest();
+
+// Digests, so the comparison takes the same time whatever the length of the token sent.
+const hasToken = (req: Request): boolean => {
+    const token = req.header('X-Proxy-Token');
+    if (!token) return false;
+    return crypto.timingSafeEqual(crypto.createHash('sha256').update(token).digest(), TOKEN_DIGEST);
+};
+
+app.use((req: Request, res: Response, next: NextFunction): void => {
+    // What comes back is another site's page: it must not run as this origin.
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (hasToken(req)) return next();
+    res.status(401).send('unauthorized');
+});
 
 app.get('/*', async (req: Request, res: Response): Promise<void> => {
     const startedAt = Date.now();
@@ -18,6 +38,11 @@ app.get('/*', async (req: Request, res: Response): Promise<void> => {
             : req.originalUrl;
 
         console.log(`Proxying ${url}`);
+
+        if (!await checkDestination(url)) {
+            res.status(400).send('invalid-url');
+            return;
+        }
 
         const cfg = parseConfig(req);
         res.setHeader('X-Browser-Engine', cfg.engine);
@@ -38,6 +63,11 @@ app.get('/*', async (req: Request, res: Response): Promise<void> => {
             debug(`No pool for country '${cfg.country}' — falling back to the default pool`);
         }
 
+        const gone = new AbortController();
+        res.once('close', () => {
+            if (!res.writableFinished) gone.abort();
+        });
+
         const engine = ENGINES[cfg.engine];
         const triedIds = new Set<string>();
         let usedProxy: Proxy | undefined;
@@ -46,7 +76,7 @@ app.get('/*', async (req: Request, res: Response): Promise<void> => {
         let finalBody = 'no-proxy-available';
         let finalContentType: string | undefined;
 
-        for (let attempt = 1; attempt <= cfg.totalAttempts; attempt++) {
+        for (let attempt = 1; attempt <= cfg.totalAttempts && !gone.signal.aborted; attempt++) {
             // Pick a proxy for this attempt (excluding ones already tried).
             let proxy: Proxy | undefined;
             if (cfg.useProxy) {
@@ -75,6 +105,7 @@ app.get('/*', async (req: Request, res: Response): Promise<void> => {
                 headers: cfg.headers,
                 waitUntil: cfg.waitUntil,
                 responseTimeout: cfg.responseTimeout,
+                signal: gone.signal,
             }, proxy);
 
             finalStatus = outcome.status;
@@ -106,16 +137,26 @@ app.get('/*', async (req: Request, res: Response): Promise<void> => {
         res.status(finalStatus).send(finalBody);
 
     } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : 'Unknown error';
-        console.log('Unexpected error', message);
-        debug(`Failed after ${Date.now() - startedAt}ms`, error instanceof Error ? error.stack : error);
+        if (error instanceof Busy) {
+            debug(error.message);
+            res.status(503).send('busy');
+            return;
+        }
+        if (isRefusal(error)) {
+            debug(error instanceof Error ? error.message : error);
+            res.status(403).send('destination-refused');
+            return;
+        }
+
+        console.log('Unexpected error', redact(error instanceof Error ? error.message : String(error)));
+        debug(`Failed after ${Date.now() - startedAt}ms`, redact(error instanceof Error ? error.stack ?? '' : String(error)));
 
         // Must not throw again: a bad header left on the response would reject this async
         // handler, which express 4 does not catch.
         try {
             if (!res.headersSent) {
                 res.removeHeader('Content-Type');
-                res.status(503).send(message);
+                res.status(503).send('internal-error');
             } else {
                 res.end();
             }
@@ -134,13 +175,13 @@ process.on('unhandledRejection', (reason: unknown) => {
     console.log('Unhandled rejection', reason instanceof Error ? reason.stack : reason);
 });
 process.on('uncaughtException', (error: Error) => {
-    console.log('Uncaught exception', error.stack ?? error.message);
+    console.log('Uncaught exception', redact(error.stack ?? error.message));
 });
 
 Proxies.load();
 
-app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Local proxy listening on 0.0.0.0:${PORT} (default engine: ${DEFAULT_ENGINE}, ${Proxies.size()} proxies${Proxies.countries().length ? `, countries: ${Proxies.countries().join(', ')}` : ''})`);
+app.listen(PORT, environment.HOST, () => {
+    console.log(`Local proxy listening on ${environment.HOST}:${PORT} (default engine: ${DEFAULT_ENGINE}, ${Proxies.size()} proxies${Proxies.countries().length ? `, countries: ${Proxies.countries().join(', ')}` : ''})`);
 });
 
 initEngines()

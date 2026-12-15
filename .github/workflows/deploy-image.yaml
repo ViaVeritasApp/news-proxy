@@ -32,12 +32,29 @@ jobs:
     # plus CJK/Thai/Arabic font packages, so a cold cache is a long build. Warm
     # builds hit the gha cache and finish in a couple of minutes.
     timeout-minutes: 45
+    # A release tag publishes what production runs: the `production` environment's required reviewers approve it
+    # before the job gets Google credentials. A branch build runs in an environment named after its branch.
+    environment: ${{ github.ref_type == 'tag' && 'production' || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: A release tag is on main
+        if: github.ref_type == 'tag'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "The release tag isn't on main: tag a commit of main." >&2
+            exit 1
+          fi
 
       - id: tag
         name: Derive image tag
         run: |
+          if [[ "$GITHUB_REF" == refs/tags/* && ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "A release tag is v<major>.<minor>.<patch> in digits." >&2
+            exit 1
+          fi
           SHA=$(git rev-parse --short HEAD)
           TS=$(date +%s)
           case "$GITHUB_REF" in
@@ -82,10 +99,11 @@ jobs:
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
+          TAG: ${{ steps.tag.outputs.TAG }}
+          IMAGE_URL: ${{ steps.tag.outputs.IMAGE_URL }}
         run: |
           BODY=$(printf '{"repository":"%s","tag":"%s","image":"%s","commit":"%s"}' \
-            "${{ env.IMAGE }}" "${{ steps.tag.outputs.TAG }}" \
-            "${{ steps.tag.outputs.IMAGE_URL }}" "${{ github.sha }}")
+            "$IMAGE" "$TAG" "$IMAGE_URL" "$GITHUB_SHA")
 
           # Signature is over the exact bytes sent, so no trailing newline.
           SIG=$(printf '%s' "$BODY" \
@@ -97,6 +115,8 @@ jobs:
             -d "$BODY"
 
       - name: Summary
+        env:
+          TAG: ${{ steps.tag.outputs.TAG }}
         run: |
-          echo "Pushed \`${{ steps.tag.outputs.TAG }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "Pushed \`$TAG\`" >> $GITHUB_STEP_SUMMARY
           echo "Flux notified; falls back to the 10m scan if the webhook failed." >> $GITHUB_STEP_SUMMARY

@@ -10,7 +10,7 @@ interface Closable {
 // outlive the request that opened it.
 const CLOSE_TIMEOUT = 10_000;
 
-const withTimeout = async <T>(promise: Promise<T>, ms: number): Promise<T> => {
+export const withTimeout = async <T>(promise: Promise<T>, ms: number): Promise<T> => {
     let timer: NodeJS.Timeout | undefined;
     try {
         return await Promise.race([
