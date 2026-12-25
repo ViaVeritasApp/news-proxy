@@ -1,0 +1,8 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    # GitHub reads this file from main only.
+    target-branch: dev
+    schedule:
+      interval: weekly
