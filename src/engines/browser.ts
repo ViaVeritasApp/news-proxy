@@ -60,6 +60,22 @@ const read = async (page: Page, response: HTTPResponse | null): Promise<string> 
 const readBody = (page: Page, response: HTTPResponse | null): Promise<string> =>
     withTimeout(read(page, response), environment.NAV_TIMEOUT);
 
+const NAVIGATED = /execution context was destroyed|cannot find context/i;
+
+// A challenge that clears navigates the page, which can happen while its body is being
+// read. The document that replaces it is the one to return.
+const readSettled = async (page: Page, current: () => HTTPResponse | null): Promise<string> => {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await readBody(page, current());
+        } catch (err: unknown) {
+            if (attempt === 3 || !(err instanceof Error) || !NAVIGATED.test(err.message)) throw err;
+            debug('browser: page navigated while being read, reading the new document');
+            await page.waitForFunction(() => document.readyState === 'complete', { timeout: environment.NAV_TIMEOUT });
+        }
+    }
+};
+
 const WEB_SCHEMES = new Set(['http:', 'https:']);
 const SUBRESOURCE_SCHEMES = new Set(['http:', 'https:', 'data:', 'blob:']);
 
@@ -118,10 +134,11 @@ const visit = async (page: Page, req: FetchRequest, name: string): Promise<Fetch
     });
 
     const navResponse = await page.goto(req.url, { waitUntil: req.waitUntil, timeout: environment.NAV_TIMEOUT });
+    const current = (): HTTPResponse | null => lastNav ?? navResponse;
 
-    let status = navResponse?.status() ?? 200;
-    let contentType = navResponse?.headers()['content-type'];
-    let body = await readBody(page, navResponse);
+    let body = await readSettled(page, current);
+    let status = current()?.status() ?? 200;
+    let contentType = current()?.headers()['content-type'];
 
     if (isHardBlock(body)) {
         // Terminal Cloudflare ban — no point waiting, rotate to another IP.
@@ -140,9 +157,8 @@ const visit = async (page: Page, req: FetchRequest, name: string): Promise<Fetch
             await page.waitForNetworkIdle({ idleTime: 500, timeout: req.responseTimeout }).catch(() => {});
         } catch { /* still challenged after the wait budget */ }
 
-        const cleared: HTTPResponse | null = lastNav ?? navResponse;
-        contentType = cleared?.headers()['content-type'];
-        body = await readBody(page, cleared);
+        body = await readSettled(page, current);
+        contentType = current()?.headers()['content-type'];
         if (isHardBlock(body) || CHALLENGE_TITLE.test(await page.title())) {
             debug(`${name}: challenge NOT cleared`);
             return { status: 503, body, contentType, blocked: true };
