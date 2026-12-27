@@ -36,7 +36,7 @@ jobs:
     # before the job gets Google credentials. A branch build runs in an environment named after its branch.
     environment: ${{ github.ref_type == 'tag' && 'production' || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
