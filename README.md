@@ -58,9 +58,9 @@ The docker image will not compile in MacOS as there are limitations with the sys
 | `AXIOS_CONCURRENCY` | `16` | Concurrent `axios` requests |
 | `AXIOS_QUEUE` | `128` | `axios` requests that may wait for a slot; past that they get `503 busy` |
 | `MAX_BODY_BYTES` | `20971520` | Response size ceiling, decompressed (the rendered document for the browser engines); past it `502 response-too-large` |
-| `FORWARD_USER_AGENT` | Firefox 144 | Default `User-Agent` sent upstream |
-| `FORWARD_ACCEPT` | browser `Accept` | Default `Accept` sent upstream |
-| `FORWARD_ACCEPT_LANGUAGE` | `en-US,en;q=0.5` | Default `Accept-Language` sent upstream |
+| `FORWARD_USER_AGENT` | Firefox 144 | Default `User-Agent` sent upstream; `cloak` sends its own |
+| `FORWARD_ACCEPT` | browser `Accept` | Default `Accept` sent upstream; `cloak` sends its own |
+| `FORWARD_ACCEPT_LANGUAGE` | `en-US,en;q=0.5` | Default `Accept-Language` sent upstream; `cloak` sends its own |
 
 Everything is read in [`src/environment.ts`](src/environment.ts) via `envalid`.
 
