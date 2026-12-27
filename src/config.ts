@@ -39,8 +39,9 @@ const CONNECTION_LEVEL = new Set([
 ]);
 
 // X-C-<Header> overrides a default outright. Empty value removes the header.
-const collectHeaders = (req: Request): Record<string, string> => {
-    const headers: Record<string, string> = { ...DEFAULT_FORWARD_HEADERS };
+const collectHeaders = (req: Request, engine: Engine): Record<string, string> => {
+    // cloak spoofs a complete Chrome: a default from here would contradict its client hints.
+    const headers: Record<string, string> = engine === 'cloak' ? {} : { ...DEFAULT_FORWARD_HEADERS };
     // Lower-cased default names, so an override lands on the default regardless of the
     // casing the caller used (`X-C-user-agent` must replace `User-Agent`, not add a second).
     const canonical = new Map(Object.keys(DEFAULT_FORWARD_HEADERS).map(k => [k.toLowerCase(), k]));
@@ -97,7 +98,7 @@ export const parseConfig = (req: Request): RequestConfig => {
         waitUntil,
         // Retry rotation only makes sense for auto-selected proxies.
         rotating: useProxy && !requestedId,
-        headers: collectHeaders(req),
+        headers: collectHeaders(req, engine),
     };
 };
 
