@@ -1,4 +1,4 @@
-import { HTTPResponse, Page, Protocol } from 'puppeteer';
+import { HTTPResponse, Page, Protocol, TimeoutError } from 'puppeteer';
 import { CHALLENGE_TITLE, isChallenge, isHardBlock } from '../cloudflare.js';
 import { debug, redact } from '../log.js';
 import { Proxy } from '../proxies.js';
@@ -14,6 +14,14 @@ import { Egress, openEgress } from './egress.js';
 // spent on. A cap queues the surplus instead of launching it.
 const gate = createGate('browser', environment.BROWSER_CONCURRENCY, environment.BROWSER_QUEUE);
 
+const CALLER_GONE: FetchOutcome = { status: 503, body: 'caller-gone', blocked: false };
+
+// Settles when the caller leaves, so a page nobody will read gives its browser slot back.
+const callerGone = (signal: AbortSignal | undefined): Promise<FetchOutcome> => new Promise(resolve => {
+    if (signal?.aborted) resolve(CALLER_GONE);
+    else signal?.addEventListener('abort', () => resolve(CALLER_GONE), { once: true });
+});
+
 // Wraps a page-based engine as a RequestEngine. The challenge handling lives here
 // because clearing an interstitial needs the live page.
 export const asRequestEngine = (engine: BrowserEngine): RequestEngine => ({
@@ -22,7 +30,7 @@ export const asRequestEngine = (engine: BrowserEngine): RequestEngine => ({
 
     fetch(req: FetchRequest, proxy: Proxy | undefined): Promise<FetchOutcome> {
         return gate(async () => req.signal?.aborted
-            ? { status: 503, body: 'caller-gone', blocked: false }
+            ? CALLER_GONE
             : browserFetch(engine, req, proxy));
     },
 });
@@ -126,6 +134,9 @@ const guardRequests = async (
     await session.send('Fetch.enable', { patterns: [{ urlPattern: '*' }], handleAuthRequests: true });
 };
 
+const parsed = (page: Page): Promise<boolean> =>
+    withTimeout(page.evaluate(() => document.readyState !== 'loading'), 2000).catch(() => false);
+
 const visit = async (page: Page, req: FetchRequest, name: string): Promise<FetchOutcome> => {
     // A cleared challenge navigates again, and that document is the one to return.
     let lastNav: HTTPResponse | null = null;
@@ -133,7 +144,13 @@ const visit = async (page: Page, req: FetchRequest, name: string): Promise<Fetch
         if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) lastNav = r;
     });
 
-    const navResponse = await page.goto(req.url, { waitUntil: req.waitUntil, timeout: environment.NAV_TIMEOUT });
+    const navResponse = await page.goto(req.url, { waitUntil: req.waitUntil, timeout: environment.NAV_TIMEOUT })
+        .catch(async (err: unknown) => {
+            // One advert that never answers holds `load` back: a document that is all there is still the answer.
+            if (!(err instanceof TimeoutError) || !lastNav || !await parsed(page)) throw err;
+            debug(`${name}: ${req.waitUntil} never came, reading the document as it is`);
+            return lastNav;
+        });
     const current = (): HTTPResponse | null => lastNav ?? navResponse;
 
     let body = await readSettled(page, current);
@@ -148,6 +165,7 @@ const visit = async (page: Page, req: FetchRequest, name: string): Promise<Fetch
 
     if (isChallenge(body)) {
         debug(`${name}: challenge detected, waiting up to ${req.responseTimeout}ms`);
+        const challenge = current();
         try {
             await page.waitForFunction(
                 (pattern: string) => !new RegExp(pattern, 'i').test(document.title || ''),
@@ -165,7 +183,9 @@ const visit = async (page: Page, req: FetchRequest, name: string): Promise<Fetch
         }
 
         debug(`${name}: challenge cleared`);
-        status = 200;
+        // The article behind a challenge can still be a 404. One cleared in place has no answer of its own.
+        const cleared = current();
+        status = cleared && cleared !== challenge ? cleared.status() : 200;
     }
 
     return { status, body, contentType, blocked: false };
@@ -191,7 +211,10 @@ const browserFetch = async (
         await guardRequests(page, navigatedHosts, new URL(req.url).origin, scoped);
         if (dropped.length) debug(`${engine.name}: Chrome manages these, not sent — ${dropped.join(', ')}`);
 
-        const outcome = await visit(page, req, engine.name);
+        const visiting = visit(page, req, engine.name);
+        // Closing the page under it rejects a visit that lost the race.
+        visiting.catch(() => {});
+        const outcome = await Promise.race([visiting, callerGone(req.signal)]);
         if (navigationRefused()) throw new RefusedDestination(req.url);
         return outcome;
     } catch (err: unknown) {
