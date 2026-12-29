@@ -42,6 +42,8 @@ const CONNECTION_LEVEL = new Set([
 const collectHeaders = (req: Request, engine: Engine): Record<string, string> => {
     // cloak spoofs a complete Chrome: a default from here would contradict its client hints.
     const headers: Record<string, string> = engine === 'cloak' ? {} : { ...DEFAULT_FORWARD_HEADERS };
+    // The default names Firefox, and a Chrome that claims to be Firefox is challenged far more often.
+    if (engine === 'puppeteer') delete headers['User-Agent'];
     // Lower-cased default names, so an override lands on the default regardless of the
     // casing the caller used (`X-C-user-agent` must replace `User-Agent`, not add a second).
     const canonical = new Map(Object.keys(DEFAULT_FORWARD_HEADERS).map(k => [k.toLowerCase(), k]));
